@@ -1,4 +1,5 @@
 import AppKit
+import CFNetwork
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,15 +17,36 @@ struct Exit: Codable, Identifiable {
 
 struct Status: Decodable {
     let profile, snapshot, mode, group: String
-    let online, enabled, tun, managed, active: Bool
-    let paths, domains: [String]
+    let online, enabled, tun, pac, managed, active: Bool
+    let paths, domains, bypass, managedBypass: [String]
     let groups: [Exit]
+
+    static var systemExceptions: Set<String>? {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+              settings[kCFNetworkProxiesHTTPEnable as String] as? Bool == true,
+              settings[kCFNetworkProxiesHTTPSEnable as String] as? Bool == true,
+              settings[kCFNetworkProxiesProxyAutoConfigEnable as String] as? Bool != true else { return nil }
+        let entries = settings[kCFNetworkProxiesExceptionsList as String] as? [String] ?? []
+        return Set(entries.map { $0.lowercased() })
+    }
+
+    var bypassActive: Bool {
+        !bypass.isEmpty && online && enabled && !tun && !pac &&
+            Self.systemExceptions?.isSuperset(of: bypass) == true
+    }
+
+    var applied: Bool {
+        mode == "global" ? bypassActive : active && (bypass.isEmpty || bypassActive)
+    }
+
+    var systemBypass: Bool { !bypass.isEmpty }
 }
 
 struct Change: Encodable {
     let snapshot, group: String
     let paths, domains: [String]
-    let restore: Bool
+    let restore, systemBypass: Bool
+    let existing: Set<String>
 }
 
 enum Engine {
@@ -153,6 +175,7 @@ final class Manager: ObservableObject {
     @Published var apps: [InstalledApp] = []
     @Published var picked = Set<String>()
     @Published var domains = [String]()
+    @Published var systemBypass = false
     @Published var domainInput = "" {
         didSet { domainError = "" }
     }
@@ -170,12 +193,18 @@ final class Manager: ObservableObject {
     }
     var changed: Bool {
         guard let info else { return false }
-        return picked != Set(info.paths) || domains != info.domains || hasDraft || group != info.group
+        return picked != Set(info.paths) || domains != info.domains || hasDraft || group != info.group ||
+            systemBypass != info.systemBypass
+    }
+    var keepGlobal: Bool {
+        guard let info, info.mode == "global" else { return false }
+        return info.systemBypass || (systemBypass && (!domains.isEmpty || hasDraft))
     }
     var canApply: Bool {
         guard let info else { return false }
+        if systemBypass && domains.isEmpty && !hasDraft && info.bypass.isEmpty { return false }
         return info.online && info.enabled && info.groups.contains { $0.name == group } &&
-            (changed || !info.active)
+            (changed || !info.applied)
     }
     var showing: [InstalledApp] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,6 +224,7 @@ final class Manager: ObservableObject {
         info = status
         picked = Set(status.paths)
         domains = status.domains
+        systemBypass = status.systemBypass
         domainInput = ""
         domainError = ""
         group = status.group
@@ -281,7 +311,19 @@ final class Manager: ObservableObject {
 
     func change(restore: Bool) async {
         guard let info, busy.isEmpty else { return }
-        let change = Change(snapshot: info.snapshot, group: group, paths: picked.sorted(), domains: domains, restore: restore)
+        let sync = systemBypass && !domains.isEmpty && !restore
+        let change = Change(snapshot: info.snapshot, group: group, paths: picked.sorted(), domains: domains,
+                            restore: restore, systemBypass: sync, existing: Status.systemExceptions ?? [])
+        let global = keepGlobal && !restore
+        func verified(_ status: Status) -> Bool {
+            guard status.online else { return false }
+            let removed = Set(info.managedBypass).subtracting(status.managedBypass)
+            if !removed.isEmpty && status.enabled && !status.pac &&
+                Status.systemExceptions?.isDisjoint(with: removed) != true { return false }
+            if restore { return !status.managed }
+            if sync && !status.bypassActive { return false }
+            return global ? status.mode == "global" : status.active
+        }
         busy = "正在校验配置…"
         message = ""
         defer { busy = "" }
@@ -316,18 +358,22 @@ final class Manager: ObservableObject {
             var refreshed = try await Engine.status()
             if !running.isEmpty {
                 for _ in 0..<26 {
-                    if refreshed.online && (restore || refreshed.active) { break }
+                    if verified(refreshed) { break }
                     try await Task.sleep(nanoseconds: 500_000_000)
                     refreshed = try await Engine.status()
                 }
             }
             update(refreshed)
-            if restore {
+            if !verified(refreshed) {
+                self.error = sync || info.systemBypass
+                    ? "配置已保存，但未确认系统代理例外或 Clash 模式生效。请检查系统代理、TUN 和 PAC，再刷新。"
+                    : "已保存，但未确认规则生效。请检查 Clash 的规则模式、代理出口和扩展脚本。"
+            } else if restore {
                 message = "已恢复该订阅原有规则与模式。"
-            } else if refreshed.active {
-                message = "规则已生效。请重新连接网站或重开应用。"
+            } else if global {
+                message = sync ? "已核对系统代理例外。全局模式下仅域名直连。" : "已撤销本订阅的系统代理例外，仍为全局模式。"
             } else {
-                self.error = "已保存，但未确认规则生效。请检查 Clash 的规则模式、代理出口和扩展脚本，或点「恢复原配置」。"
+                message = "规则已生效。请重新连接网站或重开应用。"
             }
         } catch {
             if relaunch { try? await openVerge() }
@@ -384,6 +430,14 @@ struct WebsiteList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
+                Toggle("全局模式也直连", isOn: $manager.systemBypass)
+                    .toggleStyle(.switch).controlSize(.small)
+                if manager.systemBypass {
+                    Text(manager.info?.tun == true || manager.info?.pac == true
+                         ? "请开启系统代理，并关闭 TUN 和 PAC，才能使用全局域名直连。"
+                         : "同步到系统代理例外。所有订阅及遵循系统代理的应用都会直连这些域名。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("每行一个域名或网址。网址只取域名，路径和参数不会保存。")
                     .foregroundStyle(.secondary)
                 HStack(alignment: .bottom, spacing: 12) {
@@ -409,7 +463,7 @@ struct WebsiteList: View {
                 }
                 Text(verbatim: "example.com  仅此域名     ·     *.example.com  仅子域名     ·     +.example.com  两者都含")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "* 匹配任意长度（可跨层级），? 匹配单个字符，例如 api?.example.com。")
+                Text(verbatim: manager.systemBypass ? "全局直连仅支持上面三种写法。" : "* 匹配任意长度（可跨层级），? 匹配单个字符，例如 api?.example.com。")
                     .font(.callout).foregroundStyle(.secondary)
             }.padding(.horizontal, 24)
             Divider()
@@ -417,7 +471,7 @@ struct WebsiteList: View {
                 VStack(spacing: 10) {
                     Image(systemName: "globe").font(.system(size: 30)).foregroundStyle(teal)
                     Text("还没有直连域名").font(.headline)
-                    Text("匹配的网站在任何接入 Clash 的应用中都直连。").foregroundStyle(.secondary)
+                    Text("添加域名后，点击「应用更改」保存。").foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -497,9 +551,16 @@ struct Panel: View {
                     secondaryButton: .cancel(Text("取消")))
             }
             let restore = pending == .restore
-            let summary = restore ? "还原启用前的规则和模式，撤销本工具对该订阅的更改。" :
-                "直连范围：\(manager.picked.count) 个应用、\(manager.domains.count) 条域名规则。其余被 Clash 接管的连接走 \(manager.group)。原订阅的分流与拦截规则会被前置规则覆盖，原文件内容会先备份。"
-            return Alert(title: Text(restore ? "恢复原配置？" : "切换到规则模式并应用？"),
+            let title = restore ? "恢复原配置？" : manager.keepGlobal ? "保留全局模式并应用？" : "切换到规则模式并应用？"
+            var summary = restore ? "还原该订阅原有规则和运行模式。" : manager.keepGlobal
+                ? "全局模式下仅域名例外生效。应用清单和默认代理组仅在规则模式下生效。"
+                : "规则模式下，\(manager.picked.count) 个应用、\(manager.domains.count) 条域名规则直连，其他受管连接走 \(manager.group)。前置规则将优先于原有分流与拦截规则。"
+            if !restore && manager.systemBypass && !manager.domains.isEmpty {
+                summary += "\n\n将 \(manager.domains.count) 条域名规则同步到系统代理例外。所有订阅及遵循系统代理的应用都会受影响。"
+            } else if manager.info?.systemBypass == true {
+                summary += "\n\n撤销本订阅添加的系统代理例外，保留原有例外和其他订阅仍在用的域名。"
+            }
+            return Alert(title: Text(title),
                 message: Text(summary + "\n\nClash Verge 将正常退出并重新打开，期间网络可能短暂中断或直连。"),
                 primaryButton: .default(Text(restore ? "恢复并重启" : "应用并重启")) {
                     Task { await manager.change(restore: restore) }
@@ -606,7 +667,7 @@ struct Panel: View {
                 }
             }
             if manager.page != .websites {
-                Text("勾选的应用和匹配的域名直连，其余由 Clash 接管的流量走默认代理组。")
+                Text(manager.keepGlobal ? "当前保持全局模式，按应用直连需在 Clash 中切换到规则模式。" : "规则模式下，勾选的应用和匹配的域名直连，其余受管连接走默认代理组。")
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -655,8 +716,13 @@ struct Panel: View {
         if !info.enabled { return "请先开启系统代理或 TUN，再刷新。" }
         if !info.groups.contains(where: { $0.name == manager.group }) { return "请先选择一个可用的代理组。" }
         if manager.hasDraft { return "应用更改时将同时添加输入框中的域名" }
+        if manager.systemBypass && manager.domains.isEmpty && info.bypass.isEmpty { return "请先添加直连域名。" }
         if manager.changed { return "有尚未应用的更改" }
         if !manager.message.isEmpty { return manager.message }
+        if info.systemBypass && !info.bypassActive { return "未检测到系统代理例外，请检查系统代理、TUN 和 PAC。" }
+        if info.mode == "global" {
+            return info.bypassActive ? "系统代理例外已生效，全局模式下仅域名直连。" : "要保留全局模式，请在「域名直连」开启「全局模式也直连」。"
+        }
         if info.active { return "已核对当前运行中的规则" }
         if info.managed { return "规则未生效，请检查出口或重新应用。" }
         return "尚未启用 · 确认后才会修改当前订阅"
@@ -665,7 +731,8 @@ struct Panel: View {
     var footer: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("直连：\(manager.picked.count) 个应用 · \(manager.domains.count) 条域名规则").fontWeight(.semibold)
+                Text(manager.keepGlobal ? "全局模式 · \(manager.domains.count) 条域名规则" :
+                    "直连：\(manager.picked.count) 个应用 · \(manager.domains.count) 条域名规则").fontWeight(.semibold)
                 Text(hint).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer()

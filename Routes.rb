@@ -13,12 +13,18 @@ class Routes
   ROOT = File.join(SUPPORT, 'io.github.clash-verge-rev.clash-verge-rev')
   STORAGE = File.join(SUPPORT, 'ClashDirect')
   CORE = '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'
-  SOCKET = '/tmp/verge/verge-mihomo.sock'
+  SOCKETS = [
+    "/var/run/clash-verge-service/users/#{Process.uid}/verge-mihomo.sock",
+    File.join(Dir.tmpdir, 'verge-mihomo.sock'),
+    '/tmp/verge/verge-mihomo.sock'
+  ].freeze
+  # Clash Verge uses these even with use_default_bypass off if the custom list is empty.
+  DEFAULT_BYPASS = %w[127.0.0.1 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 localhost *.local *.crashlytics.com <local>].freeze
 
   attr_reader :snapshot
 
-  def initialize(root = ROOT, storage = STORAGE, socket = SOCKET)
-    @root, @storage, @socket = root, storage, socket
+  def initialize(root = ROOT, storage = STORAGE, sockets = SOCKETS)
+    @root, @storage, @sockets = root, storage, Array(sockets)
     @config = File.join(root, 'config.yaml')
     profiles = YAML.safe_load(File.read(File.join(root, 'profiles.yaml')))
     items = profiles.fetch('items')
@@ -35,15 +41,24 @@ class Routes
     filename = item.fetch('file')
     raise RouteError, '规则文件名无效。' unless filename.match?(/\A[\w.-]+\.ya?ml\z/)
     @rules_file = File.join(root, 'profiles', filename)
-    @state_file = File.join(storage, digest([@uid, filename].to_json) + '.json')
-    [@rules_file, @config, @state_file].each do |file|
+    @profile_id = digest([@uid, filename].to_json)
+    @state_file = File.join(storage, @profile_id + '.json')
+    @verge_file = File.join(root, 'verge.yaml')
+    @bypass_file = File.join(storage, 'system-proxy.json')
+    [@rules_file, @config, @state_file, @verge_file, @bypass_file].each do |file|
       raise RouteError, '配置文件为符号链接，已停止写入。' if File.symlink?(file)
     end
     @settings = File.read(@config)
     @mode = YAML.safe_load(@settings).fetch('mode').downcase
     @original = File.read(@rules_file)
     @state = File.exist?(@state_file) ? JSON.parse(File.read(@state_file)) : nil
-    @snapshot = digest([@uid, filename, @original, @mode, @state].to_json)
+    @verge = File.read(@verge_file)
+    @prefs = YAML.safe_load(@verge)
+    @bypass_text = File.read(@bypass_file) if File.exist?(@bypass_file)
+    @bypass = @bypass_text ? JSON.parse(@bypass_text) : {'profiles' => {}, 'added' => []}
+    @entries = @bypass.fetch('profiles').fetch(@profile_id, [])
+    proxy = @prefs.slice('system_proxy_bypass', 'use_default_bypass', 'enable_system_proxy', 'proxy_auto_config', 'enable_tun_mode')
+    @snapshot = digest([@uid, filename, @original, @mode, @state, proxy, @bypass].to_json)
   end
 
   def digest(text)
@@ -51,11 +66,18 @@ class Routes
   end
 
   def api(path)
-    return unless File.socket?(@socket)
-    data, _, result = Open3.capture3('/usr/bin/curl', '-q', '-fsS', '--max-time', '2',
-                                    '--noproxy', '*', '--unix-socket', @socket, "http://localhost/#{path}")
-    JSON.parse(data) if result.success?
-  rescue JSON::ParserError
+    @sockets.each do |socket|
+      next unless File.socket?(socket)
+      data, _, result = Open3.capture3('/usr/bin/curl', '-q', '-fsS', '--max-time', '2',
+                                      '--noproxy', '*', '--unix-socket', socket, "http://localhost/#{path}")
+      next unless result.success?
+      response = JSON.parse(data)
+      next unless response.is_a?(Hash)
+      @sockets = [socket] # 同一次操作的配置、代理组和规则必须来自同一个内核。
+      return response
+    rescue JSON::ParserError
+      next
+    end
     nil
   end
 
@@ -115,21 +137,75 @@ class Routes
   end
 
   def status
-    preferences = YAML.safe_load(File.read(File.join(@root, 'verge.yaml')))
     live = api('configs')
     groups = live ? exits : []
     group = @state&.fetch('group') || groups.first&.fetch('name') || 'GLOBAL'
     paths = @state&.fetch('paths') || []
     domains = @state&.fetch('domains', []) || []
-    enabled = !!(preferences['enable_system_proxy'] || preferences['enable_tun_mode'])
+    tun = !!(@prefs['enable_tun_mode'] || live&.dig('tun', 'enable'))
+    enabled = !!(@prefs['enable_system_proxy'] || tun)
     active = !!(@state && live && live['mode'] == 'rule' && (paths.empty? || live['find-process-mode'] != 'off') &&
                 groups.any? { |entry| entry['name'] == group } && effective?(paths, group, domains))
     {
       'profile' => @name, 'snapshot' => @snapshot, 'paths' => paths, 'domains' => domains,
       'mode' => live ? live['mode'] : @mode, 'online' => !!live,
-      'enabled' => enabled, 'tun' => !!preferences['enable_tun_mode'],
+      'enabled' => enabled, 'tun' => tun, 'pac' => !!@prefs['proxy_auto_config'],
+      'bypass' => @entries, 'managedBypass' => @bypass.fetch('added') - DEFAULT_BYPASS,
       'managed' => !!@state, 'active' => active, 'group' => group, 'groups' => groups
     }
+  end
+
+  def system_domains(domains)
+    domains.flat_map do |pattern|
+      domain_rule(pattern)
+      host = pattern.sub(/\A[+*]\./, '')
+      if host.match?(/[?*]/)
+        raise RouteError, '全局直连仅支持完整域名、*.example.com 和 +.example.com。请移除其他通配符或关闭全局直连。'
+      end
+      pattern.start_with?('+.') ? [host, "*." + host] : [pattern]
+    end.uniq
+  end
+
+  def bypass_plan(input)
+    desired = input['systemBypass'] && !input['restore'] ? system_domains(input.fetch('domains')) : []
+    return [@verge, @bypass_text] if @entries.empty? && desired.empty?
+    if !desired.empty? && (!@prefs['enable_system_proxy'] || @prefs['enable_tun_mode'] || @prefs['proxy_auto_config'])
+      raise RouteError, '全局域名直连需要开启系统代理，并关闭 TUN 和 PAC。'
+    end
+
+    # The OS has one list. Only drop an entry once its last subscribing profile releases it.
+    profiles = @bypass.fetch('profiles').dup
+    desired.empty? ? profiles.delete(@profile_id) : profiles[@profile_id] = desired
+    requested = profiles.values.flatten.uniq
+    custom = @prefs['system_proxy_bypass'].to_s.split(',').map(&:strip).reject(&:empty?)
+    previous = @bypass.fetch('added')
+    base = custom.map(&:downcase) - previous
+    defaults = @prefs['use_default_bypass'] == false ? [] : DEFAULT_BYPASS
+    additions = requested - base - defaults
+    # A matching exception already present in macOS before first sync belongs to the user.
+    existing = input.fetch('existing', []) - previous
+    owned = additions - existing
+    if defaults.empty? && base.empty? && !additions.empty?
+      additions = DEFAULT_BYPASS | additions
+      owned = DEFAULT_BYPASS | owned
+    end
+    removed = previous - additions
+    merged = custom.reject { |item| removed.include?(item.downcase) } + (additions - custom.map(&:downcase))
+    updated = @verge
+    unless custom == merged
+      value = merged.join(',')
+      setting = "system_proxy_bypass: #{value.to_json}"
+      updated = if @prefs.key?('system_proxy_bypass')
+                  @verge.sub(/^system_proxy_bypass:.*$/) { setting }
+                else
+                  @verge + "\n#{setting}\n"
+                end
+      unless YAML.safe_load(updated) == @prefs.merge('system_proxy_bypass' => value)
+        raise RouteError, '无法安全更新系统代理例外，配置未写入。'
+      end
+    end
+    registry = JSON.pretty_generate('profiles' => profiles, 'added' => owned) unless profiles.empty?
+    [updated, registry]
   end
 
   def validate(rules)
@@ -149,9 +225,10 @@ class Routes
     if @state && @state['digest'] != digest(@original)
       raise RouteError, '规则文件已被其他程序修改，为避免覆盖已停止。原始内容保存在「打开备份目录」中的 original 字段。'
     end
+    verge, registry = bypass_plan(input)
     if input['restore']
       raise RouteError, '当前订阅没有备份。' unless @state
-      return [@state.fetch('original'), @state.fetch('mode'), nil]
+      return [@state.fetch('original'), @state.fetch('mode'), nil, verge, registry]
     end
     group = input.fetch('group')
     paths = input.fetch('paths').uniq.sort
@@ -160,6 +237,10 @@ class Routes
     if online
       live = api('configs')
       raise RouteError, '请先启动 Clash Verge。' unless live
+      raise RouteError, '运行模式已变化，请刷新后再试。' unless live['mode'] == @mode
+      if input['systemBypass'] && !domains.empty? && live.dig('tun', 'enable')
+        raise RouteError, '请先关闭 TUN，或取消全局域名直连。'
+      end
       raise RouteError, '请在 Clash 中开启进程匹配。' if !paths.empty? && live['find-process-mode'] == 'off'
       raise RouteError, '该代理组没有可用的代理出口，请检查节点选择。' unless exits.any? { |entry| entry['name'] == group }
     end
@@ -174,7 +255,8 @@ class Routes
       'original' => baseline, 'mode' => @state ? @state.fetch('mode') : @mode,
       'group' => group, 'paths' => paths, 'domains' => domains, 'digest' => digest(output)
     }
-    [output, 'rule', state]
+    keep_global = @mode == 'global' && (!@entries.empty? || (input['systemBypass'] && !domains.empty?))
+    [output, keep_global ? 'global' : 'rule', state, verge, registry]
   end
 
   def atomic(file, text)
@@ -191,19 +273,30 @@ class Routes
     FileUtils.mkdir_p(@storage, mode: 0o700)
     File.open(File.join(@storage, '.lock'), 'w', 0o600) do |lock|
       raise RouteError, '另一个窗口正在保存。' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
-      rules, mode, state = prepare(input, online: false)
+      rules, mode, state, verge, registry = prepare(input, online: false)
       raise RouteError, '请先完全退出 Clash Verge。' if api('configs')
       validate(make_rules(state.fetch('paths'), state.fetch('group'), state.fetch('domains'))) if state
       raise RouteError, '原模式不受支持。' unless %w[rule global direct].include?(mode)
       updated = @settings.sub(/^mode: *[a-zA-Z]+ *$/,"mode: #{mode}")
       raise RouteError, '没有找到可以安全更新的模式设置。' unless YAML.safe_load(updated)['mode'] == mode
-      raise RouteError, '配置已更改，请刷新。' unless Routes.new(@root, @storage, @socket).snapshot == @snapshot && File.read(@config) == @settings
+      unless Routes.new(@root, @storage, @sockets).snapshot == @snapshot && File.read(@config) == @settings && File.read(@verge_file) == @verge
+        raise RouteError, '配置已更改，请刷新。'
+      end
       begin
-        atomic(@state_file, JSON.pretty_generate(state)) if state
-        atomic(@rules_file, rules)
+        atomic(@bypass_file, registry) if registry && registry != @bypass_text
+        atomic(@verge_file, verge) unless verge == @verge
+        atomic(@state_file, JSON.pretty_generate(state)) if state && state != @state
+        atomic(@rules_file, rules) unless rules == @original
         atomic(@config, updated) unless updated == @settings
         File.unlink(@state_file) unless state
+        File.unlink(@bypass_file) if @bypass_text && !registry
       rescue StandardError
+        atomic(@verge_file, @verge) if verge != @verge && File.read(@verge_file) == verge
+        if @bypass_text
+          atomic(@bypass_file, @bypass_text) if registry != @bypass_text
+        elsif registry && File.exist?(@bypass_file)
+          File.unlink(@bypass_file)
+        end
         atomic(@config, @settings) if File.read(@config) == updated && updated != @settings
         atomic(@rules_file, @original) if File.read(@rules_file) == rules
         if @state
